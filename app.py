@@ -1,7 +1,10 @@
 """双屏台词场控系统。
 
-- 场控页（/）：粘贴台词、翻页、查看两块屏的确认状态、停用/复接副屏。
+- 场控页（/）：粘贴台词、翻页、查看两块屏的确认状态、停用/复接副屏、
+  查看当前和上一份稿每句的观众待阅票数并标记已阅。
 - 主屏（/screen/main）与副屏（/screen/sub）：SSE 长连接接收当前句，换句后自动回报。
+- 观众页（/audience）：独立 SSE 接收字幕，可点「这句太快」；票记到点击时看到的
+  那一稿、那一句，同一浏览器对同一稿同一句只计一票。
 - 所有状态保存在单进程内存中，依赖线程锁保护；Docker 中以单 worker 运行。
 """
 
@@ -26,6 +29,7 @@ _state = {
     "index": -1,          # 当前句下标，-1 表示尚未开始
     "log": [],            # 操作/事件日志
     "advance_tokens": {}, # 翻页幂等令牌 -> 生效后的 index
+    "draft_id": 0,        # 当前稿号，每次加载台词 +1
 }
 _screens = {
     name: {
@@ -37,6 +41,16 @@ _screens = {
     }
     for name in SCREEN_NAMES
 }
+
+# 观众反馈：只保留当前稿和上一份稿。
+# draft_id -> {"lines": [...], "votes": {句下标: {"voters": {观众id...}, "read": 已阅水位}}}
+# 待阅票数 = len(voters) - read；「已阅」把 read 提到当前票数，
+# 之后新到的票（含翻句/换稿后才到的迟到票）仍是待阅。
+_drafts = {}
+
+# 观众 SSE 连接：conn -> 推送队列。观众数量不限，纯接收字幕，
+# 不参与主副屏的确认/翻句规则。
+_audience = {}
 
 
 def _log(message):
@@ -55,6 +69,28 @@ def _push(screen_name, event):
         q = _screens[screen_name]["queue"]
     if q is not None:
         q.put(event)
+
+
+def _push_audience(event):
+    """向所有在线观众的 SSE 队列广播事件。"""
+    with _lock:
+        queues = list(_audience.values())
+    for q in queues:
+        q.put(event)
+
+
+def _draft_payload(draft_id):
+    """组装一稿的观众反馈（每句待阅/总票数），供场控页展示。须在锁内调用。"""
+    draft = _drafts.get(draft_id)
+    if draft is None:
+        return None
+    items = []
+    for i, text in enumerate(draft["lines"]):
+        votes = draft["votes"].get(i)
+        total = len(votes["voters"]) if votes else 0
+        read = votes["read"] if votes else 0
+        items.append({"index": i, "text": text, "total": total, "pending": total - read})
+    return {"draft_id": draft_id, "items": items}
 
 
 def _screen_payload(name, sc):
@@ -115,6 +151,12 @@ def _public_state():
             "block_reason": "；".join(reasons),
             "unconfirmed": unconfirmed,
             "log": list(_state["log"]),
+            "draft_id": _state["draft_id"],
+            "audience_count": len(_audience),
+            "feedback": {
+                "current": _draft_payload(_state["draft_id"]),
+                "previous": _draft_payload(_state["draft_id"] - 1),
+            },
         }
 
 
@@ -135,6 +177,11 @@ def screen_page(name):
     return render_template("screen.html", name=name, title=title)
 
 
+@app.get("/audience")
+def audience_page():
+    return render_template("audience.html")
+
+
 # ---------------------------------------------------------------------------
 # 场控接口
 # ---------------------------------------------------------------------------
@@ -146,7 +193,10 @@ def api_state():
 
 @app.post("/api/lines")
 def api_load_lines():
-    """加载台词：文本域按行切分，空行忽略；加载后回到未开播状态。"""
+    """加载台词：文本域按行切分，空行忽略；加载后回到未开播状态。
+
+    每次加载稿号 +1；只保留当前稿和上一份稿的反馈，更早的稿停止收票。
+    """
     payload = request.get_json(silent=True) or {}
     raw = payload.get("lines", "")
     if not isinstance(raw, str):
@@ -158,13 +208,20 @@ def api_load_lines():
         _state["lines"] = lines
         _state["index"] = -1
         _state["advance_tokens"].clear()
+        _state["draft_id"] += 1
+        draft_id = _state["draft_id"]
+        _drafts[draft_id] = {"lines": list(lines), "votes": {}}
+        # 更早的稿停止收票：清理其数据，之后的提交会被拒并提示
+        for old_draft in [d for d in _drafts if d < draft_id - 1]:
+            del _drafts[old_draft]
         for sc in _screens.values():
             sc["acked_index"] = None
             sc["awaiting_catchup"] = None
-    _log(f"加载台词 {len(lines)} 句")
+    _log(f"加载台词 {len(lines)} 句（第 {draft_id} 稿）")
     for name in SCREEN_NAMES:
         _push(name, {"type": "lines", "total": len(lines)})
-    return jsonify({"ok": True, "total": len(lines)})
+    _push_audience({"type": "lines", "draft_id": draft_id, "total": len(lines)})
+    return jsonify({"ok": True, "total": len(lines), "draft_id": draft_id})
 
 
 @app.post("/api/advance")
@@ -209,6 +266,7 @@ def api_advance():
         _state["index"] += 1
         new_index = _state["index"]
         text = _state["lines"][new_index]
+        draft_id = _state["draft_id"]
         _state["advance_tokens"][token] = new_index
         # 令牌表只保留最近 50 个，防止无限增长
         if len(_state["advance_tokens"]) > 50:
@@ -222,6 +280,8 @@ def api_advance():
     _log(f"翻到第 {new_index + 1} 句")
     for name in SCREEN_NAMES:
         _push(name, {"type": "line", "index": new_index, "text": text})
+    _push_audience({"type": "line", "draft_id": draft_id,
+                    "index": new_index, "text": text})
 
     result = _public_state()
     result["ok"] = True
@@ -418,6 +478,128 @@ def api_disconnect(name):
         q.put({"type": "close"})
     _log(f"{'主屏' if name == 'main' else '副屏'}主动下线（{str(conn)[:8]}）")
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# 观众接口：字幕流、「这句太快」投票、场控已阅
+# ---------------------------------------------------------------------------
+
+@app.get("/api/stream/audience")
+def api_stream_audience():
+    """观众字幕流：只接收字幕，不回报、不参与主副屏的确认规则；连接数不限。"""
+    conn = uuid.uuid4().hex
+    q = queue.Queue()
+    with _lock:
+        _audience[conn] = q
+        index = _state["index"]
+        hello = {
+            "type": "hello",
+            "conn": conn,
+            "draft_id": _state["draft_id"],
+            "index": index,
+            "text": _state["lines"][index] if 0 <= index < len(_state["lines"]) else "",
+            "total": len(_state["lines"]),
+        }
+    q.put(hello)
+
+    def generate():
+        try:
+            while True:
+                try:
+                    event = q.get(timeout=5)
+                except queue.Empty:
+                    yield ": ping\n\n"  # 心跳：维持代理/浏览器连接，并及时暴露断连
+                    continue
+                import json
+                yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+        finally:
+            with _lock:
+                if _audience.get(conn) is q:  # 只清理自己的队列
+                    del _audience[conn]
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/feedback")
+def api_feedback():
+    """观众点「这句太快」。
+
+    - 票按请求里的 draft_id/index 归属（即观众点击时看到的那一稿、那一句），
+      即使场控已经翻句或换稿，迟到的票照样归到原句；
+    - 同一观众（浏览器）对同一稿同一句只计一票，重复提交返回 duplicate；
+    - 只收当前稿和上一份稿；更早的稿已停止收票，返回提示。
+    """
+    payload = request.get_json(silent=True) or {}
+    audience_id = payload.get("audience_id")
+    draft_id = payload.get("draft_id")
+    index = payload.get("index")
+    if not isinstance(audience_id, str) or not audience_id:
+        return jsonify({"ok": False, "error": "缺少观众标识 audience_id"}), 400
+    if not isinstance(draft_id, int) or not isinstance(index, int):
+        return jsonify({"ok": False, "error": "draft_id 和 index 必须是整数"}), 400
+
+    with _lock:
+        current_draft = _state["draft_id"]
+        if draft_id > current_draft:
+            return jsonify({"ok": False, "error": "稿件编号无效"}), 400
+        draft = _drafts.get(draft_id)
+        if draft is None:
+            return jsonify({
+                "ok": False,
+                "error": "这份稿子已停止收集意见（仅保留当前和上一份稿）",
+                "stopped": True,
+            }), 410
+        if not 0 <= index < len(draft["lines"]):
+            return jsonify({"ok": False, "error": "句下标超出该稿范围"}), 400
+
+        votes = draft["votes"].setdefault(index, {"voters": set(), "read": 0})
+        if audience_id in votes["voters"]:
+            return jsonify({
+                "ok": True,
+                "duplicate": True,
+                "message": "这句已经点过了，只计一票",
+                "pending": len(votes["voters"]) - votes["read"],
+            })
+        votes["voters"].add(audience_id)
+        pending = len(votes["voters"]) - votes["read"]
+        # 迟到票：提交归属的稿/句已不是场控正在播的稿/句
+        late = draft_id != current_draft or index != _state["index"]
+
+    if late:
+        _log(f"观众迟到意见：归到第 {draft_id} 稿第 {index + 1} 句（待阅 {pending} 票）")
+    else:
+        _log(f"观众意见：第 {draft_id} 稿第 {index + 1} 句「这句太快」（待阅 {pending} 票）")
+    return jsonify({"ok": True, "duplicate": False, "pending": pending})
+
+
+@app.post("/api/feedback/read")
+def api_feedback_read():
+    """场控把某句当前已计入的票标记为已阅。
+
+    只标记到点击这一刻已算进去的票（已阅水位提到当前票数）；
+    之后新收到的票（含迟到票）仍然是待阅。
+    """
+    payload = request.get_json(silent=True) or {}
+    draft_id = payload.get("draft_id")
+    index = payload.get("index")
+    if not isinstance(draft_id, int) or not isinstance(index, int):
+        return jsonify({"ok": False, "error": "draft_id 和 index 必须是整数"}), 400
+    with _lock:
+        draft = _drafts.get(draft_id)
+        if draft is None:
+            return jsonify({"ok": False, "error": "该稿已停止收集意见"}), 410
+        if not 0 <= index < len(draft["lines"]):
+            return jsonify({"ok": False, "error": "句下标超出该稿范围"}), 400
+        votes = draft["votes"].get(index)
+        marked = len(votes["voters"]) if votes else 0
+        if votes:
+            votes["read"] = marked
+    _log(f"第 {draft_id} 稿第 {index + 1} 句反馈已阅（{marked} 票）")
+    return jsonify({"ok": True, "marked": marked, "pending": 0})
 
 
 if __name__ == "__main__":

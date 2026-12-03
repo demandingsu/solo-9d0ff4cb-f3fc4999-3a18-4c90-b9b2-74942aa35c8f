@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>观众字幕</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; background: #0b0f1a; color: #f2f5fa;
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
+    body { display: flex; flex-direction: column; overflow: hidden; }
+    .topbar { display: flex; justify-content: space-between; align-items: center;
+      padding: 14px 28px; background: #121a2c; border-bottom: 1px solid #22304d; }
+    .topbar .name { font-size: 20px; font-weight: 700; letter-spacing: 2px; }
+    .topbar .meta { font-size: 14px; color: #8ea2c4; }
+    .dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%;
+      margin-right: 7px; vertical-align: middle; }
+    .dot.online { background: #3ddc84; box-shadow: 0 0 8px #3ddc84; }
+    .dot.offline { background: #ff5c5c; box-shadow: 0 0 8px #ff5c5c; }
+    .stage { flex: 1; display: flex; align-items: center; justify-content: center;
+      padding: 36px 60px; text-align: center; }
+    #line { font-size: clamp(30px, 4.6vw, 72px); line-height: 1.5; font-weight: 600;
+      text-shadow: 0 2px 18px rgba(80,140,255,.25); }
+    #line.empty { color: #46567a; font-size: clamp(22px, 2.8vw, 40px); font-weight: 400; }
+    .panel { padding: 18px 28px 26px; text-align: center;
+      border-top: 1px solid #1c2740; background: #0e1626; }
+    #fastBtn { border: none; border-radius: 12px; padding: 16px 46px; font-size: 20px;
+      font-weight: 700; cursor: pointer; font-family: inherit;
+      background: #b54708; color: #fff; transition: background .15s; }
+    #fastBtn:hover:not(:disabled) { background: #9a3c07; }
+    #fastBtn:disabled { opacity: .45; cursor: not-allowed; }
+    #fastBtn.voted { background: #22304d; color: #7cc1ff; opacity: 1; }
+    #hint { margin-top: 12px; font-size: 14px; color: #8ea2c4; min-height: 22px; }
+    #hint.ok { color: #5be39a; }
+    #hint.err { color: #ff8fa3; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="name">观众字幕</div>
+    <div class="meta">
+      <span><span id="connDot" class="dot offline"></span><span id="connText">连接中…</span></span>
+    </div>
+  </div>
+  <div class="stage"><div id="line" class="empty">等待场控开始…</div></div>
+  <div class="panel">
+    <button id="fastBtn" disabled>这句太快 🏃</button>
+    <div id="hint"></div>
+  </div>
+
+  <script>
+    // 同一浏览器的固定观众标识：同一稿同一句只计一票
+    let audienceId = localStorage.getItem("audience_id");
+    if (!audienceId) {
+      audienceId = (crypto.randomUUID ? crypto.randomUUID()
+        : String(Date.now()) + "-" + Math.random());
+      localStorage.setItem("audience_id", audienceId);
+    }
+    // 本浏览器已投过票的句子：{ 稿号: [句下标...] }，用于按钮置灰；后端仍会兜底去重
+    let voted = {};
+    try { voted = JSON.parse(localStorage.getItem("audience_votes") || "{}"); } catch (e) {}
+
+    let shownDraft = null;   // 本机正在显示的稿号
+    let shownIndex = null;   // 本机正在显示的句下标
+
+    const lineEl = document.getElementById("line");
+    const connDot = document.getElementById("connDot");
+    const connText = document.getElementById("connText");
+    const fastBtn = document.getElementById("fastBtn");
+    const hintEl = document.getElementById("hint");
+
+    function setConn(kind, text) {
+      connDot.className = "dot " + kind;
+      connText.textContent = text;
+    }
+
+    function hasVoted(draft, index) {
+      return (voted[draft] || []).includes(index);
+    }
+
+    function refreshBtn() {
+      if (shownIndex === null || shownDraft === null) {
+        fastBtn.disabled = true;
+        fastBtn.classList.remove("voted");
+        fastBtn.textContent = "这句太快 🏃";
+        return;
+      }
+      if (hasVoted(shownDraft, shownIndex)) {
+        fastBtn.disabled = true;
+        fastBtn.classList.add("voted");
+        fastBtn.textContent = "已提交 ✓";
+      } else {
+        fastBtn.disabled = false;
+        fastBtn.classList.remove("voted");
+        fastBtn.textContent = "这句太快 🏃";
+      }
+    }
+
+    function renderLine(draftId, index, text) {
+      shownDraft = draftId;
+      shownIndex = index;
+      lineEl.classList.remove("empty");
+      lineEl.textContent = text;
+      hintEl.textContent = "";
+      hintEl.className = "";
+      refreshBtn();
+    }
+
+    function renderEmpty(draftId, msg) {
+      shownDraft = draftId;
+      shownIndex = null;
+      lineEl.classList.add("empty");
+      lineEl.textContent = msg;
+      refreshBtn();
+    }
+
+    fastBtn.onclick = async () => {
+      if (shownIndex === null || shownDraft === null) return;
+      // 关键：提交的是点击这一刻本机正在显示的稿号和句下标；
+      // 即使场控已翻句/换稿，后端也按这个归属记票
+      const draftId = shownDraft, index = shownIndex;
+      fastBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/feedback", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({audience_id: audienceId, draft_id: draftId, index}),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ok) {
+          voted[draftId] = [...(voted[draftId] || []), index];
+          localStorage.setItem("audience_votes", JSON.stringify(voted));
+          hintEl.className = "ok";
+          hintEl.textContent = data.duplicate
+            ? "这句你已经点过了，只计一票"
+            : `已收到：这句太快（该句待阅 ${data.pending} 票）`;
+        } else {
+          // 例如：这份稿子已停止收集意见
+          hintEl.className = "err";
+          hintEl.textContent = data.error || "提交失败，请稍后再试";
+        }
+      } catch (err) {
+        hintEl.className = "err";
+        hintEl.textContent = "网络异常，提交失败，请稍后再试";
+      }
+      refreshBtn();
+    };
+
+    function connect() {
+      setConn("offline", "连接中…");
+      const es = new EventSource("/api/stream/audience");
+
+      es.addEventListener("hello", (e) => {
+        const d = JSON.parse(e.data);
+        setConn("online", "已连接");
+        if (d.index >= 0 && d.text) {
+          renderLine(d.draft_id, d.index, d.text);  // 连上即显示正在播的一句
+        } else {
+          renderEmpty(d.draft_id, d.total ? "台词已加载，等待场控开始…" : "等待场控开始…");
+        }
+      });
+
+      es.addEventListener("line", (e) => {
+        const d = JSON.parse(e.data);
+        renderLine(d.draft_id, d.index, d.text);
+      });
+
+      es.addEventListener("lines", (e) => {
+        const d = JSON.parse(e.data);
+        renderEmpty(d.draft_id, "台词已更新，等待场控开始…");
+      });
+
+      es.onerror = () => {
+        setConn("offline", "连接中断，自动重连中…");
+      };
+    }
+
+    refreshBtn();
+    connect();
+  </script>
+</body>
+</html>
